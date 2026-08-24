@@ -47,7 +47,7 @@ export function buildIndex(memories: readonly Memory[], maxTokens: number, scope
     lines.push(line)
     used += line.length + 1
   }
-  const foldNote = folded > 0 ? `\n_已折叠 ${folded} 条低优先级记忆，用 memory_search 或 /memory search 查询。_\n` : ''
+  const foldNote = folded > 0 ? `\n_已折叠 ${folded} 条低优先级记忆，用 /memory search 查询。_\n` : ''
   if (lines.length === 0 && folded === 0) return `${header}_（暂无记忆）_\n`
   return `${header}${lines.join('\n')}\n${foldNote}`
 }

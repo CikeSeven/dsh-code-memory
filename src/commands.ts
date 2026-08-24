@@ -1,13 +1,10 @@
 /**
- * `/memory` command family + optional TUI completion tree. All output goes
- * through CommandResult.text, which the dispatching UI renders directly —
- * no custom surfaces, so every frontend (TUI included) gets the same views.
+ * Pure `/memory` command logic.
+ *
+ * The standard host owns command registration; this module only parses input,
+ * calls MemoryStore, and returns renderable results.
  * @module dsh-code-memory/commands
  */
-import type { Context } from '@deepseek-ai/cordis'
-// Type-only: resolves ctx.commands.
-import type {} from '@deepseek-ai/dsh-commands'
-import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import { MEMORY_SCOPES, MEMORY_TYPES } from './types.js'
 import type { Memory, MemoryScope, MemoryType } from './types.js'
 import type { MemoryStore } from './store/store.js'
@@ -15,31 +12,17 @@ import { summarize } from './store/index-file.js'
 import { buildCompactReport } from './store/compact.js'
 import { pathsStale } from './recall/staleness.js'
 
-/** Structural view of the TUI command-tree service; the real type lives in dsh-TUI. */
-interface TuiCommandTreesLike {
-  register(provider: {
-    root: string
-    descriptions?: Readonly<Partial<Record<'zh' | 'en', string>>>
-    children(canonicalPath: readonly string[]): readonly {
-      name: string
-      description: string
-      descriptions?: Readonly<Partial<Record<'zh' | 'en', string>>>
-    }[]
-  }): () => void
+export type CommandResult = {
+  readonly kind: 'success' | 'error'
+  readonly text?: string
 }
 
-const SUBCOMMANDS = [
-  { name: 'list', description: '列出记忆（[global|project] [fact|episode|procedure] [--all] [--tags a,b]）' },
-  { name: 'add', description: '显式写入一条记忆（--scope --type --tags --paths --symbols --importance）' },
-  { name: 'show', description: '查看一条记忆全文（<id>）' },
-  { name: 'rm', description: '删除一条记忆（<id>）' },
-  { name: 'search', description: '关键词检索（<query> [--tags a,b]）' },
-  { name: 'stats', description: '记忆库健康统计（数量/来源/陈旧度/失效锚点）' },
-  { name: 'compact', description: '巩固报告：近重复对、失效锚点、长期未确认记忆' },
-  { name: 'on', description: '开启自动召回与捕获' },
-  { name: 'off', description: '关闭自动召回与捕获' },
-  { name: 'rebuild', description: '从文件重建 MEMORY.md 索引与镜像' },
-] as const
+export interface CommandHandler {
+  execute(
+    input: { readonly rawInput: string },
+    context: { readonly signal: AbortSignal },
+  ): CommandResult | Promise<CommandResult>
+}
 
 function parseFlags(args: string[]): { flags: Record<string, string>; rest: string[] } {
   const flags: Record<string, string> = {}
@@ -90,19 +73,20 @@ const USAGE = `用法：
   /memory search <关键词> [--tags a,b]
   /memory stats                记忆库健康统计
   /memory compact              巩固报告（近重复/失效锚点/长期未确认）
-  /memory on | off             开关自动召回与捕获
-  /memory rebuild              重建索引与镜像`
+  /memory on | off             开关记忆命令
+  /memory rebuild              从文件重建 MEMORY.md 索引`
 
-/** Register the /memory command and (when the TUI is composed) its completion tree. */
-export function registerMemoryCommands(ctx: Context, store: MemoryStore): void {
-  ctx.commands.register({
-    name: 'memory',
-    description: '跨会话记忆：浏览、写入、检索、巩固、开关',
-    input: { hint: '[list|add|show|rm|search|stats|compact|on|off|rebuild] …' },
-    handler: async ({ agent, rawInput }): Promise<CommandResult> => {
-      const cwd = agent.session.header.cwd ?? process.cwd()
-      const [sub = '', ...rest] = rawInput.trim().split(/\s+/u).filter((part) => part.length > 0)
+/** Build the standard flat Command handler for the `/memory` contribution. */
+export function createMemoryCommandHandler(store: MemoryStore, cwd = process.cwd()): CommandHandler {
+  return {
+    async execute({ rawInput }, { signal }): Promise<CommandResult> {
+      if (signal.aborted) return { kind: 'error', text: 'memory 命令已取消' }
+      const normalized = rawInput.trim().replace(/^\/?memory(?:\s+|$)/u, '')
+      const [sub = '', ...rest] = normalized.split(/\s+/u).filter((part) => part.length > 0)
       try {
+        if (sub !== '' && sub !== 'on' && sub !== 'off' && !(await store.toggles()).enabled) {
+          return { kind: 'error', text: '记忆命令已关闭，请先执行 /memory on' }
+        }
         switch (sub) {
           case '':
             return { kind: 'success', text: await memoryOverview(store, cwd) }
@@ -133,14 +117,7 @@ export function registerMemoryCommands(ctx: Context, store: MemoryStore): void {
         return { kind: 'error', text: `memory 命令失败：${String(error)}` }
       }
     },
-  })
-
-  const trees = ctx.get('tuiCommandTrees', false) as TuiCommandTreesLike | undefined
-  trees?.register({
-    root: 'memory',
-    descriptions: { zh: '跨会话记忆', en: 'Cross-session memory' },
-    children: (path) => (path.length === 1 ? SUBCOMMANDS : []),
-  })
+  }
 }
 
 export async function memoryOverview(store: MemoryStore, cwd: string): Promise<string> {
@@ -154,7 +131,7 @@ export async function memoryOverview(store: MemoryStore, cwd: string): Promise<s
   }
   const lines = [
     `记忆库：global ${byScope.global} 条，project ${byScope.project} 条（另 ${superseded} 条已失效）`,
-    `自动召回 ${toggles.recallEnabled ? '开' : '关'} · 自动捕获 ${toggles.captureEnabled ? '开' : '关'}`,
+    `记忆命令 ${toggles.enabled ? '开' : '关'}`,
   ]
   if (warnings.length > 0) lines.push(`⚠ ${warnings.length} 个文件解析失败：`, ...warnings.map((w) => `  - ${w}`))
   const recent = memories.filter((m) => m.status === 'active').slice(0, 5)
@@ -288,7 +265,7 @@ export function memoryCompact(store: MemoryStore, cwd: string): string {
   const report = buildCompactReport(store, cwd)
   const lines: string[] = []
   if (report.nearDupPairs.length > 0) {
-    lines.push(`近重复对（${report.nearDupPairs.length} 对，建议保留较新/较准的一条，用 memory_write + supersede 合并）：`)
+    lines.push(`近重复对（${report.nearDupPairs.length} 对，建议保留较新/较准的一条，再用 /memory rm 清理旧条目）：`)
     for (const pair of report.nearDupPairs) {
       lines.push(`  similarity=${pair.similarity.toFixed(2)}`)
       lines.push(`    ${formatLine(pair.a, cwd)}`)
@@ -308,9 +285,9 @@ export function memoryCompact(store: MemoryStore, cwd: string): string {
 }
 
 export async function memoryToggle(store: MemoryStore, enabled: boolean): Promise<CommandResult> {
-  const ok = await store.setToggles({ recallEnabled: enabled, captureEnabled: enabled })
-  if (!ok) return { kind: 'error', text: '存储域不可用，开关未持久化（重启后恢复默认开启）' }
-  return { kind: 'success', text: `自动召回与捕获已${enabled ? '开启' : '关闭'}` }
+  const ok = await store.setToggles({ enabled })
+  if (!ok) return { kind: 'error', text: 'LocalStorage 未挂载，开关未持久化（重启后恢复开启）' }
+  return { kind: 'success', text: `记忆命令已${enabled ? '开启' : '关闭'}` }
 }
 
 export function memoryRebuild(store: MemoryStore, cwd: string): string {

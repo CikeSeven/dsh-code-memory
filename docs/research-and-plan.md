@@ -1,5 +1,7 @@
 # dsh-code-memory 记忆插件：调研与开发计划
 
+> **历史文档说明（2026-08-25）**：本文的 Part 2 是早期 Cordis 插件方案，已被当前 Community v0.15 standard Host facet 实现取代。当前入口、能力声明和验证方式以根目录 `dsh-plugin.json`、`src/index.ts`、`README.md` 及 `scripts/validate-manifest.mjs` 为准；本文仅保留调研背景。
+
 > 目标：为 dsh（deepseek-harness）编写一个跨会话记忆插件，兼容 dsh-TUI。
 > 调研日期：2026-08-17。本文档分两部分：Part 1 全网调研结论，Part 2 开发计划。
 

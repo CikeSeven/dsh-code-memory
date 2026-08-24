@@ -1,5 +1,7 @@
 # dsh-code-memory 改进计划（2026-08）
 
+> **历史文档说明（2026-08-25）**：以下 W1–W7 针对旧版 Cordis runtime 的改进项不再代表当前标准 facet 的能力边界。当前实现只声明 Command 与 LocalStorage；以 `dsh-plugin.json`、`src/index.ts` 和 `README.md` 为准。
+
 基于 2026-08-17 对主流编码 agent 记忆方案的调研（Claude Code 生态 / claude-mem、Cline/Roo Memory Bank、mem0 / Zep / Letta、Serena 等代码情报工具、以及 staleness/consolidation 方向的学术实测），对照本插件 M1–M4 现状的差距分析与本轮工作项。
 
 调研详细来源见对话记录；核心结论：

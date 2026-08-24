@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { MemoryStore } from '../src/store/store.js'
-import { resolveConfig } from '../src/config.js'
 import {
   memoryAdd,
   memoryCompact,
@@ -29,8 +28,7 @@ beforeEach(() => {
   // escapes the tmp sandbox whenever an ancestor (e.g. /tmp/.git) is a repo.
   mkdirSync(join(cwd, '.git'), { recursive: true })
   process.env.DSH_HOME = join(root, 'dsh-home')
-  store = new MemoryStore(resolveConfig({}))
-  store.detachDomain()
+  store = new MemoryStore()
 })
 
 afterEach(() => {
@@ -83,7 +81,7 @@ describe('/memory command handlers', () => {
     expect(out).toContain('project 1 条')
   })
 
-  it('toggle without domain reports non-persistent', async () => {
+  it('toggle without LocalStorage reports non-persistent', async () => {
     const result = await memoryToggle(store, false)
     expect(result.kind).toBe('error')
   })

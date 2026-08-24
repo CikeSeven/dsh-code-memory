@@ -1,138 +1,116 @@
 /**
- * dsh-code-memory — cross-session memory for DeepSeek Harness agents.
+ * Community v0.15 standard Host facet for dsh-code-memory.
  *
- * Design (see docs/research-and-plan.md): markdown files are the single
- * source of truth; a small MEMORY.md index is injected at session start;
- * prompt-time recall rides the `agent/pre-step` waterfall; the model writes
- * memories itself through `memory_*` tools; rule-gated nudges and a
- * compaction rescue are the only automatic capture — nothing is written
- * without the model distilling it first.
- *
- * This module is a thin shell: registration, config, and wiring only.
+ * The facet deliberately exposes only the standard lifecycle surface. Markdown
+ * files remain the memory source of truth; the host LocalStorage contract is
+ * used for one JSON toggle record.
  * @module dsh-code-memory
  */
-
-import type { Context } from '@deepseek-ai/cordis'
-import type { Session } from '@deepseek-ai/dsh-session'
-// Type-only: resolves the session/* and agent/* cordis event declarations.
-import type {} from '@deepseek-ai/dsh-agent'
-// Type-only: resolves ctx.commands.
-import type {} from '@deepseek-ai/dsh-commands'
-// Type-only: resolves ctx.storageDomain / ctx.storage.domain.
-import type {} from '@deepseek-ai/dsh-storage-domain'
-// Type-only: resolves ctx.systemPrompt.
-import type {} from '@deepseek-ai/dsh-system-prompt'
-// Type-only: resolves ctx.tools.
-import type {} from '@deepseek-ai/dsh-tools'
-import { registerMemoryEventTypes } from './registration.js'
-import { memoryDomainSpec } from './domain.js'
-import { resolveConfig } from './config.js'
+import { createMemoryCommandHandler } from './commands.js'
 import { MemoryStore } from './store/store.js'
-import { RecallTracker } from './recall/tracker.js'
-import { registerMemoryCommands } from './commands.js'
-import { registerSessionStartRecall } from './hooks/session-start.js'
-import { registerPreStepRecall } from './hooks/pre-step.js'
-import { registerCapture } from './hooks/capture.js'
-import { registerCompactionRescue } from './hooks/compaction.js'
-import { registerMemoryTools } from './tools.js'
-import { MEMORY_GUIDANCE } from './prompt.js'
-// Re-export the event types + SessionEventMap merge: the package root must
-// carry the declare-module side effect for consumers resolving the built d.ts.
-export type * from './events.js'
-export { Config } from './config.js'
-import type { Config } from './config.js'
+import type { JsonValue } from './types.js'
 
-export const name = 'dsh-code-memory'
+type MaybePromise<T> = T | PromiseLike<T>
 
-/**
- * Wire the memory plugin.
- * @param ctx - Cordis context (agent loop + session services composed).
- * @param config - Validated plugin config (schema defaults applied).
- */
-export function apply(ctx: Context, config: Config = {}): void {
-  // Register the event types BEFORE anything can publish or validate: the
-  // strict read paths refuse logs with unknown non-ignorable types.
-  // Registration is unconditional — it also protects READING logs written by
-  // an earlier session in processes where this plugin's capture is off.
-  registerMemoryEventTypes()
+export interface ProtocolReference {
+  readonly apiVersion: string
+  readonly kind: string
+}
 
-  const resolved = resolveConfig(config)
-  if (!resolved.enabled) return
+export interface ActivationScope {
+  readonly signal: AbortSignal
+  add(dispose: () => void | Promise<void>): () => void
+}
 
-  const store = new MemoryStore(resolved)
-  // Recall→use feedback: which memories were injected into which session,
-  // so memory_get follow-ups can be attributed to a recall channel.
-  const tracker = new RecallTracker()
-  tracker.attach(ctx)
+export interface LocalStorage {
+  get(input: { readonly key: string }): MaybePromise<{ readonly value: JsonValue | null }>
+  set(input: { readonly key: string; readonly value: JsonValue }): MaybePromise<{ readonly stored: true }>
+  delete(input: { readonly key: string }): MaybePromise<{ readonly deleted: boolean }>
+}
 
-  // Storage domain: runtime toggles + derived mirror. Memory is an
-  // enhancement, so a failed open degrades to file-only instead of crashing
-  // the harness.
-  ctx.inject(['storageDomain'], (ictx) => {
-    const opened = ictx.storageDomain.open(memoryDomainSpec)
-      .then((domain) => {
-        store.attachDomain(domain)
-        return domain
-      })
-    opened.catch((error: unknown) => {
-      store.detachDomain()
-      process.stderr.write(`[dsh-code-memory] storage domain unavailable, file-only mode: ${String(error)}\n`)
-    })
-    ictx.effect(
-      () => async () => {
-        const domain = await opened.catch(() => undefined)
-        await domain?.close()
-      },
-      'dsh-code-memory storage domain',
-    )
-  })
+export interface CommandHandler {
+  execute(
+    input: { readonly rawInput: string },
+    context: { readonly signal: AbortSignal },
+  ): { readonly kind: 'success' | 'error'; readonly text?: string } | Promise<{ readonly kind: 'success' | 'error'; readonly text?: string }>
+}
 
-  ctx.inject(['commands'], (ictx) => {
-    registerMemoryCommands(ictx, store)
-  })
-
-  ctx.inject(['tools'], (ictx) => {
-    registerMemoryTools(ictx, store, resolved, tracker)
-  })
-
-  // Tool discipline rides the stable system-prompt sections (order 150, the
-  // tool-guidance band); injected when systemPrompt is composed, removed
-  // with this fiber.
-  ctx.inject(['systemPrompt'], (ictx) => {
-    ictx.systemPrompt.section({
-      name: 'code-memory:guidance',
-      order: 150,
-      text: MEMORY_GUIDANCE,
-    })
-  })
-
-  registerSessionStartRecall(ctx, store, resolved, tracker)
-  registerPreStepRecall(ctx, store, resolved, tracker)
-  registerCapture(ctx, store, resolved, tracker)
-  registerCompactionRescue(ctx, store, resolved)
-
-  if (resolved.smokeEvent) {
-    // Dev-only smoke test: one dummy memory/captured per session, so a
-    // resume regression on unregistered event types is caught immediately.
-    const smoked = new WeakSet<Session>()
-    ctx.on('session/event', (session) => {
-      if (smoked.has(session)) return
-      smoked.add(session)
-      // session/event callbacks run under the session's appending guard;
-      // defer the append to a microtask (same constraint as working-activity).
-      queueMicrotask(() => {
-        try {
-          session.append('memory/captured', {
-            id: 'mem_01JZK0SM0KE0000000000000',
-            type: 'fact',
-            scope: 'global',
-            source: 'user',
-            file: 'facts/smoke.md',
-          })
-        } catch {
-          // Session closed or guard still held: drop the smoke event.
-        }
-      })
-    })
+export interface ActivationContext {
+  readonly scope: ActivationScope
+  readonly protocols: {
+    client<T = unknown>(reference: ProtocolReference): T | undefined
+  }
+  readonly extensions: {
+    publish<T>(reference: ProtocolReference, name: string, handler: T): () => void
   }
 }
+
+export interface FacetModule {
+  activate(context: ActivationContext): void | Promise<void>
+  deactivate?(reason: string): void | Promise<void>
+}
+
+const STORAGE_REFERENCE: ProtocolReference = Object.freeze({
+  apiVersion: 'storage.dsh/v1alpha1',
+  kind: 'LocalStorage',
+})
+
+const COMMAND_REFERENCE: ProtocolReference = Object.freeze({
+  apiVersion: 'commands.dsh/v1alpha1',
+  kind: 'Command',
+})
+
+type FacetActivationErrorCode = 'REQUIRED_PROTOCOL_UNAVAILABLE'
+
+class FacetActivationError extends Error {
+  readonly code: FacetActivationErrorCode = 'REQUIRED_PROTOCOL_UNAVAILABLE'
+  readonly reference: ProtocolReference
+  readonly contract: ProtocolReference
+  readonly details: Readonly<{
+    readonly code: FacetActivationErrorCode
+    readonly reference: ProtocolReference
+  }>
+
+  constructor(reference: ProtocolReference) {
+    super(`Required protocol ${reference.apiVersion}#${reference.kind} is unavailable`)
+    this.name = 'FacetActivationError'
+    this.reference = reference
+    this.contract = reference
+    this.details = Object.freeze({ code: this.code, reference })
+  }
+}
+
+function isLocalStorage(value: unknown): value is LocalStorage {
+  if (typeof value !== 'object' || value === null) return false
+  const candidate = value as Record<string, unknown>
+  return typeof candidate.get === 'function'
+    && typeof candidate.set === 'function'
+    && typeof candidate.delete === 'function'
+}
+
+/** Activate one standard host facet instance. */
+export async function activate(context: ActivationContext): Promise<void> {
+  const storage = context.protocols.client<LocalStorage>(STORAGE_REFERENCE)
+  if (!isLocalStorage(storage)) throw new FacetActivationError(STORAGE_REFERENCE)
+
+  const store = new MemoryStore()
+  store.attachPluginStorage(storage)
+  context.scope.add(() => store.detachPluginStorage())
+
+  const handler: CommandHandler = createMemoryCommandHandler(store, process.cwd())
+  const publicationDisposer = context.extensions.publish(COMMAND_REFERENCE, 'memory', handler)
+  context.scope.add(publicationDisposer)
+}
+
+/**
+ * Resource cleanup belongs to the activation scope. The lifecycle coordinator
+ * calls this hook separately, so it intentionally does not dispose anything a
+ * second time.
+ */
+export async function deactivate(_reason: string): Promise<void> {
+  // The scope owns publication and storage cleanup.
+}
+
+const facet: FacetModule = { activate, deactivate }
+
+export default facet

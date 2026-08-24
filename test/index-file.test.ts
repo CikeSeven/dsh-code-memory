@@ -43,7 +43,7 @@ describe('index-file', () => {
     // 50 条 × ~80 字符 ≈ 4000+ 字符 ≈ 1000 token；预算 50 token 必然折叠
     const index = buildIndex(many, 50, 'project')
     expect(index).toMatch(/已折叠 \d+ 条/)
-    expect(index).toContain('memory_search')
+    expect(index).toContain('/memory search')
   })
 
   it('renders an empty state', () => {

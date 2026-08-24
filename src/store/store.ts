@@ -1,14 +1,12 @@
 /**
- * MemoryStore — the single facade every surface (commands, tools, hooks)
- * talks to. Files are authoritative; the storage-domain mirror and the
- * MEMORY.md index are refreshed as derived artifacts on every mutation.
+ * MemoryStore — the file-first facade used by the standard command.
+ * Markdown files are authoritative; MEMORY.md is rebuilt as a derived index.
+ * LocalStorage is used only for the small runtime toggle record.
  * @module dsh-code-memory/store/store
  */
 import { ulid } from 'ulid'
-import type { Domain } from '@deepseek-ai/dsh-storage-domain'
-import type { ResolvedConfig } from '../config.js'
-import { MEMORY_BODY_MAX_CHARS, memoryFrontmatterSchema } from '../types.js'
-import type { Memory, MemoryFrontmatter, MemoryScope, MemorySource, MemoryType } from '../types.js'
+import { MEMORY_BODY_MAX_CHARS, MEMORY_GLOBAL_INITIAL, memoryFrontmatterSchema } from '../types.js'
+import type { JsonValue, Memory, MemoryFrontmatter, MemoryGlobal, MemoryScope, MemorySource, MemoryType } from '../types.js'
 import { keywordRelevance, tokenize } from '../recall/keyword.js'
 import { rankMemories } from '../recall/scorer.js'
 import type { ScoredMemory } from '../recall/scorer.js'
@@ -16,10 +14,28 @@ import { pathsStale } from '../recall/staleness.js'
 import { deleteMemoryFile, memoryFilePath, scanMemories, writeMemoryFile } from './files.js'
 import { writeIndex } from './index-file.js'
 import { scopeDir } from './paths.js'
-import { MEMORY_GLOBAL_INITIAL, memoryDomainSpec } from '../domain.js'
-import type { MemoryGlobal } from '../domain.js'
 
-type MemoryDomain = Domain<typeof memoryDomainSpec>
+/** Minimal standard LocalStorage contract used for runtime toggles only. */
+export interface PluginStorage {
+  get(input: { readonly key: string }): MaybePromise<{ readonly value: JsonValue | null }>
+  set(input: { readonly key: string; readonly value: JsonValue }): MaybePromise<{ readonly stored: true }>
+  delete(input: { readonly key: string }): MaybePromise<{ readonly deleted: boolean }>
+}
+
+type MaybePromise<T> = T | PromiseLike<T>
+
+/** The small subset of options needed by the file-backed store. */
+export interface MemoryStoreOptions {
+  readonly scopes?: { readonly global?: boolean; readonly project?: boolean }
+  readonly recall?: { readonly maxTokens?: number }
+  readonly projectDir?: string
+}
+
+interface ResolvedMemoryStoreOptions {
+  readonly scopes: { readonly global: boolean; readonly project: boolean }
+  readonly recall: { readonly maxTokens: number }
+  readonly projectDir: string
+}
 
 /** Repo-relative path lookalikes in prose: contain `/`, end in an extension, no URL scheme. */
 const CONTENT_PATH_RE = /[\w.-]+(?:\/[\w.-]+)+\.[a-zA-Z0-9]{1,5}/gu
@@ -42,10 +58,10 @@ export function extractContentPaths(content: string): string[] {
   for (const match of content.matchAll(CONTENT_PATH_RE)) {
     const candidate = match[0]
     const before = content.slice(Math.max(0, (match.index ?? 0) - 3), match.index)
-    if (before.endsWith('://') || before.endsWith('//')) continue // URL with scheme
+    if (before.endsWith('://') || before.endsWith('//')) continue
     if (candidate.includes('..')) continue
     const segments = candidate.split('/')
-    if (DOMAIN_SEGMENT_RE.test(segments[0] ?? '')) continue // schemaless URL
+    if (DOMAIN_SEGMENT_RE.test(segments[0] ?? '')) continue
     if (segments.some((segment) => VERSION_SEGMENT_RE.test(segment))) continue
     paths.push(candidate.replace(/^\/+|\/+$/gu, ''))
   }
@@ -87,40 +103,42 @@ export interface ListResult {
 }
 
 export class MemoryStore {
-  private domain: MemoryDomain | undefined
-  private readonly domainReady: Promise<void>
-  private resolveReady!: () => void
+  private pluginStorage: PluginStorage | undefined
+  private readonly config: ResolvedMemoryStoreOptions
 
-  constructor(private readonly config: ResolvedConfig) {
-    this.domainReady = new Promise((resolve) => {
-      this.resolveReady = resolve
-    })
+  constructor(options: MemoryStoreOptions = {}) {
+    this.config = {
+      scopes: {
+        global: options.scopes?.global ?? true,
+        project: options.scopes?.project ?? true,
+      },
+      recall: {
+        maxTokens: options.recall?.maxTokens ?? 1200,
+      },
+      projectDir: options.projectDir ?? '.dsh/memory',
+    }
   }
 
-  attachDomain(domain: MemoryDomain): void {
-    this.domain = domain
-    this.resolveReady()
+  /** Attach the standard host storage used for toggles, never Markdown bodies. */
+  attachPluginStorage(storage: PluginStorage): void {
+    this.pluginStorage = storage
   }
 
-  /** Domain open failed; toggles fall back to defaults, everything else is file-only. */
-  detachDomain(): void {
-    this.resolveReady()
-  }
-
-  whenReady(): Promise<void> {
-    return this.domainReady
+  /** Remove the standard toggle backend when the activation scope closes. */
+  detachPluginStorage(): void {
+    this.pluginStorage = undefined
   }
 
   private dirFor(scope: MemoryScope, cwd: string): string {
     return scopeDir(scope, cwd, this.config.projectDir)
   }
 
-  /** Absolute global-scope memory dir (public for recall hooks). */
+  /** Absolute global-scope memory dir. */
   globalDir(): string {
     return this.dirFor('global', process.cwd())
   }
 
-  /** Absolute project-scope memory dir for a session cwd. */
+  /** Absolute project-scope memory dir for a workspace cwd. */
   projectDir(cwd: string): string {
     return this.dirFor('project', cwd)
   }
@@ -132,7 +150,7 @@ export class MemoryStore {
     return scopes
   }
 
-  /** Write a new memory file, refresh the index and mirror, report conflicts. */
+  /** Write a new Markdown memory, refresh the derived index, and report conflicts. */
   add(input: AddInput, cwd: string): AddResult {
     const dir = this.dirFor(input.scope, cwd)
     const truncated = input.content.trim().length > MEMORY_BODY_MAX_CHARS
@@ -158,9 +176,8 @@ export class MemoryStore {
     const { memories } = scanMemories(dir)
     const bodyTokens = tokenize(body)
     const inputTags = new Set((input.tags ?? []).map((tag) => tag.toLowerCase()))
-    // Write-time conflict candidates: strong topical overlap alone, or a
-    // curated-tag overlap with at least weak topical overlap (tag equality
-    // by itself is too coarse — same-tag memories are often unrelated).
+    // Strong topical overlap is enough; a shared curated tag needs at least
+    // weak topical overlap because tags alone are often too coarse.
     const conflicts = memories.filter((candidate) => {
       if (candidate.id === id || candidate.status !== 'active') return false
       const relevance = keywordRelevance(bodyTokens, candidate)
@@ -170,7 +187,6 @@ export class MemoryStore {
     })
 
     this.refreshIndex(input.scope, cwd, memories)
-    void this.mirrorPut(memory, cwd)
     return { memory, conflicts, truncated }
   }
 
@@ -212,7 +228,6 @@ export class MemoryStore {
     if (memory === undefined) return undefined
     deleteMemoryFile(this.dirFor(memory.scope, cwd), memory.file)
     this.refreshIndex(memory.scope, cwd)
-    void this.mirrorDelete(id)
     return memory
   }
 
@@ -229,14 +244,12 @@ export class MemoryStore {
     const frontmatter: MemoryFrontmatter = { ...rest }
     writeMemoryFile(this.dirFor(old.scope, cwd), frontmatter, body, file)
     this.refreshIndex(old.scope, cwd)
-    void this.mirrorPut(updated, cwd)
     return updated
   }
 
   /**
    * Confirm a memory as still true: bump `lastConfirmed` to now, refreshing
    * its recency score. Same-day touches are no-ops to avoid index churn.
-   * Called when the model explicitly pulls the full text (memory_get).
    */
   touch(id: string, cwd: string): Memory | undefined {
     const memory = this.get(id, cwd)
@@ -247,7 +260,6 @@ export class MemoryStore {
     const { body, file, ...rest } = updated
     writeMemoryFile(this.dirFor(memory.scope, cwd), { ...rest }, body, file)
     this.refreshIndex(memory.scope, cwd)
-    void this.mirrorPut(updated, cwd)
     return updated
   }
 
@@ -255,9 +267,8 @@ export class MemoryStore {
   search(queryText: string, cwd: string, filter: ListFilter = {}, nowMs = Date.now()): ScoredMemory[] {
     const { memories } = this.list(cwd, { ...filter, all: false })
     const ranked = rankMemories(memories, tokenize(queryText), nowMs)
-    // Staleness penalty: a memory whose anchored paths all vanished keeps its
-    // relevance but drops half its score, and carries the stale flag so the
-    // renderer can label it. Never hidden — stale context still beats none.
+    // Stale anchored memories remain visible but receive a half-score so a
+    // vanished path cannot outrank a current match.
     let anyStale = false
     const adjusted = ranked.map((scored) => {
       if (!pathsStale(scored.memory, cwd)) return scored
@@ -267,7 +278,7 @@ export class MemoryStore {
     return anyStale ? adjusted.sort((a, b) => b.score - a.score) : adjusted
   }
 
-  /** Rewrite MEMORY.md for every enabled scope and resync the mirror from disk. */
+  /** Rewrite MEMORY.md for every enabled scope from the Markdown files. */
   rebuild(cwd: string): { indexes: string[]; warnings: string[] } {
     const indexes: string[] = []
     const warnings: string[] = []
@@ -278,53 +289,57 @@ export class MemoryStore {
       writeIndex(dir, scanned.memories, this.config.recall.maxTokens, scope)
       indexes.push(dir)
     }
-    void this.mirrorResync(cwd)
     return { indexes, warnings }
   }
 
-  /** Runtime toggles (storage-domain global); defaults when the domain is down. */
-  async toggles(): Promise<MemoryGlobal> {
-    await this.whenReady()
-    return this.domain?.global.get() ?? MEMORY_GLOBAL_INITIAL
+  private static parsePluginToggles(value: unknown): MemoryGlobal {
+    let candidate = value
+    if (typeof candidate === 'string') {
+      try {
+        candidate = JSON.parse(candidate) as unknown
+      } catch {
+        return MEMORY_GLOBAL_INITIAL
+      }
+    }
+    if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) return MEMORY_GLOBAL_INITIAL
+    const record = candidate as Record<string, unknown>
+    if (typeof record.enabled !== 'boolean') return MEMORY_GLOBAL_INITIAL
+    return { enabled: record.enabled }
   }
 
+  private async readPluginToggles(storage: PluginStorage): Promise<MemoryGlobal> {
+    const result = await storage.get({ key: 'toggles' })
+    return MemoryStore.parsePluginToggles(result?.value)
+  }
+
+  private async writePluginToggles(storage: PluginStorage, patch: Partial<MemoryGlobal>): Promise<boolean> {
+    try {
+      const current = await this.readPluginToggles(storage)
+      const result = await storage.set({
+        key: 'toggles',
+        value: { ...current, ...patch },
+      })
+      return result?.stored === true
+    } catch {
+      return false
+    }
+  }
+
+  /** Read the one JSON toggle record, or defaults when no host storage is attached. */
+  async toggles(): Promise<MemoryGlobal> {
+    const attached = this.pluginStorage
+    return attached === undefined ? MEMORY_GLOBAL_INITIAL : this.readPluginToggles(attached)
+  }
+
+  /** Persist a toggle patch only through the attached standard LocalStorage. */
   async setToggles(patch: Partial<MemoryGlobal>): Promise<boolean> {
-    await this.whenReady()
-    if (this.domain === undefined) return false
-    await this.domain.global.set({ ...this.domain.global.get(), ...patch })
-    return true
+    const attached = this.pluginStorage
+    return attached === undefined ? false : this.writePluginToggles(attached, patch)
   }
 
   private refreshIndex(scope: MemoryScope, cwd: string, alreadyScanned?: Memory[]): void {
     const dir = this.dirFor(scope, cwd)
     const memories = alreadyScanned ?? scanMemories(dir).memories
     writeIndex(dir, memories, this.config.recall.maxTokens, scope)
-  }
-
-  private async mirrorPut(memory: Memory, cwd: string): Promise<void> {
-    await this.whenReady()
-    if (this.domain === undefined) return
-    const { body: _body, ...meta } = memory
-    await this.domain.table('meta').put(memory.id, {
-      ...meta,
-      ...(memory.scope === 'project' ? { root: this.dirFor('project', cwd) } : {}),
-    })
-  }
-
-  private async mirrorDelete(id: string): Promise<void> {
-    await this.whenReady()
-    await this.domain?.table('meta').delete(id)
-  }
-
-  private async mirrorResync(cwd: string): Promise<void> {
-    await this.whenReady()
-    if (this.domain === undefined) return
-    const { memories } = this.list(cwd, { all: true })
-    const live = new Set(memories.map((memory) => memory.id))
-    const table = this.domain.table('meta')
-    for (const key of table.keys()) {
-      if (!live.has(key)) await table.delete(key)
-    }
-    for (const memory of memories) await this.mirrorPut(memory, cwd)
   }
 }

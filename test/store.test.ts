@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { MemoryStore } from '../src/store/store.js'
-import { resolveConfig } from '../src/config.js'
 
 let root: string
 let cwd: string
@@ -17,8 +16,7 @@ beforeEach(() => {
   // escapes the tmp sandbox whenever an ancestor (e.g. /tmp/.git) is a repo.
   mkdirSync(join(cwd, '.git'), { recursive: true })
   process.env.DSH_HOME = join(root, 'dsh-home')
-  store = new MemoryStore(resolveConfig({}))
-  store.detachDomain() // 文件-only 模式：domain 永不 attach，toggles 走默认值
+  store = new MemoryStore()
 })
 
 afterEach(() => {
@@ -134,8 +132,27 @@ describe('MemoryStore (file-only)', () => {
     expect(warnings).toEqual([])
   })
 
-  it('toggles fall back to defaults without a domain', async () => {
-    expect(await store.toggles()).toEqual({ recallEnabled: true, captureEnabled: true })
-    expect(await store.setToggles({ recallEnabled: false })).toBe(false)
+  it('uses defaults and rejects writes when LocalStorage is not attached', async () => {
+    expect(await store.toggles()).toEqual({ enabled: true })
+    expect(await store.setToggles({ enabled: false })).toBe(false)
+  })
+
+  it('round-trips the single toggle record through attached LocalStorage', async () => {
+    let value: unknown | null = null
+    const storage = {
+      get: async () => ({ value }),
+      set: async ({ value: next }: { value: unknown }) => {
+        value = next
+        return { stored: true as const }
+      },
+      delete: async () => ({ deleted: value !== null }),
+    }
+    store.attachPluginStorage(storage as never)
+    expect(await store.toggles()).toEqual({ enabled: true })
+    expect(await store.setToggles({ enabled: false })).toBe(true)
+    expect(value).toEqual({ enabled: false })
+    expect(await store.toggles()).toEqual({ enabled: false })
+    store.detachPluginStorage()
+    expect(await store.setToggles({ enabled: true })).toBe(false)
   })
 })

@@ -9,7 +9,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import type { MemoryScope } from '../types.js'
 
-/** $DSH_HOME override or ~/.dsh — mirrors @deepseek-ai/dsh-home-paths behavior. */
+/** Resolve the user's dsh home override without importing a host runtime. */
 export function dshHome(): string {
   const override = process.env.DSH_HOME
   return override !== undefined && override.length > 0 ? override : join(homedir(), '.dsh')

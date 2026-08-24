@@ -1,0 +1,55 @@
+{
+  "$schema": "https://dsh.community/schemas/dsh-plugin-0.15.json",
+  "manifestVersion": "0.15",
+  "id": "com.dsh-tui-ecosystem.dsh-code-memory",
+  "name": "dsh-code-memory",
+  "version": "0.0.3",
+  "facets": {
+    "host": {
+      "entry": "lib/index.js",
+      "apiVersion": "v1alpha1"
+    }
+  },
+  "requires": {
+    "contracts": [
+      {
+        "apiVersion": "commands.dsh/v1alpha1",
+        "kind": "Command"
+      },
+      {
+        "apiVersion": "storage.dsh/v1alpha1",
+        "kind": "LocalStorage"
+      }
+    ]
+  },
+  "permissions": [
+    {
+      "name": "commands.invoke",
+      "scope": "com.dsh-tui-ecosystem.dsh-code-memory.memory",
+      "reason": "invoke the declared /memory command"
+    },
+    {
+      "name": "storage.local.read",
+      "scope": "com.dsh-tui-ecosystem.dsh-code-memory",
+      "reason": "read the component toggle record"
+    },
+    {
+      "name": "storage.local.write",
+      "scope": "com.dsh-tui-ecosystem.dsh-code-memory",
+      "reason": "write the component toggle record"
+    }
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "com.dsh-tui-ecosystem.dsh-code-memory.memory",
+        "title": "/memory",
+        "description": "Manage cross-session Markdown memories."
+      }
+    ]
+  },
+  "license": "BSD-3-Clause",
+  "source": {
+    "repository": "https://github.com/dsh-tui-ecosystem/dsh-code-memory"
+  }
+}

@@ -4,9 +4,6 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { MemoryStore } from '../src/store/store.js'
 import { buildCompactReport } from '../src/store/compact.js'
-import { RecallTracker } from '../src/recall/tracker.js'
-import { resolveConfig } from '../src/config.js'
-import type { Session } from '@deepseek-ai/dsh-session'
 
 let root: string
 let cwd: string
@@ -20,8 +17,7 @@ beforeEach(() => {
   // escapes the tmp sandbox whenever an ancestor (e.g. /tmp/.git) is a repo.
   mkdirSync(join(cwd, '.git'), { recursive: true })
   process.env.DSH_HOME = join(root, 'dsh-home')
-  store = new MemoryStore(resolveConfig({}))
-  store.detachDomain()
+  store = new MemoryStore()
 })
 
 afterEach(() => {
@@ -67,30 +63,5 @@ describe('buildCompactReport', () => {
     }
     const report = buildCompactReport(store, cwd)
     expect(report.ancient.map((memory) => memory.id)).toEqual([old.memory.id])
-  })
-})
-
-describe('RecallTracker', () => {
-  const session = { header: { cwd: '/x' } } as unknown as Session
-
-  it('attributes a follow-up to the recall channel within the TTL', () => {
-    const tracker = new RecallTracker()
-    tracker.record(session, ['mem_a'], 'pre-step', 1000)
-    expect(tracker.lookup(session, 'mem_a', 1000 + 60_000)).toBe('pre-step')
-  })
-
-  it('expires entries past the TTL and never invents hits', () => {
-    const tracker = new RecallTracker()
-    tracker.record(session, ['mem_a'], 'on-error', 1000)
-    expect(tracker.lookup(session, 'mem_a', 1000 + 31 * 60 * 1000)).toBeUndefined()
-    expect(tracker.lookup(session, 'mem_never', 1000)).toBeUndefined()
-    expect(tracker.lookup(undefined, 'mem_a', 1000)).toBeUndefined()
-  })
-
-  it('tracks sessions independently', () => {
-    const tracker = new RecallTracker()
-    const other = { header: { cwd: '/y' } } as unknown as Session
-    tracker.record(session, ['mem_a'], 'session-start')
-    expect(tracker.lookup(other, 'mem_a')).toBeUndefined()
   })
 })

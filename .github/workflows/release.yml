@@ -36,6 +36,8 @@ jobs:
       # tarball is always produced from a freshly verified tree.
       - run: pnpm build
       - run: pnpm test
+      - run: pnpm validate:manifest
+      - run: pnpm pack:verify
 
       - name: Publish to npm
         run: npm publish --access public --provenance
