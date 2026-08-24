@@ -1,7 +1,7 @@
 {
   "name": "dsh-code-memory",
   "description": "Community v0.15 standard host facet: file-first Markdown memories and the /memory command",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "type": "module",
   "packageManager": "pnpm@11.21.0",
   "main": "lib/index.js",
